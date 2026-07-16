@@ -3,7 +3,7 @@ from collections import defaultdict
 from django.contrib.contenttypes.fields import GenericRelation
 from django.db import models
 from django.db import transaction
-from django.db.models import OneToOneRel
+from django.db.models import ForeignObjectRel, OneToOneRel
 from django.db.models.deletion import ProtectedError
 from django.db.models.signals import pre_delete, post_delete
 from django.utils import timezone
@@ -105,6 +105,21 @@ class SoftDeleteModel(models.Model):
         :param kwargs: Additional keyword arguments.
         :return: (count, dict_of_counts)
         """
+        # Track every object visited by this delete so that cascades over relation
+        # cycles (e.g. mutual one-to-one references) terminate instead of recursing
+        # forever. The set is threaded through the whole cascade via kwargs. The root
+        # instance is recorded so PROTECT handling can distinguish a direct delete
+        # from a cascaded one.
+        visited = kwargs.pop('_visited', None)
+        if visited is None:
+            visited = set()
+            kwargs['_cascade_root'] = (self._meta.label, self.pk)
+        key = (self._meta.label, self.pk)
+        if key in visited:
+            return 0, {}
+        visited.add(key)
+        kwargs['_visited'] = visited
+
         pre_delete.send(
             sender=self.__class__, instance=self, using=using,
         )
@@ -190,6 +205,18 @@ class SoftDeleteModel(models.Model):
         :return: None
         """
 
+        # Same cycle protection as delete(): restore cascades can loop over mutual
+        # one-to-one references because an object is only saved as restored after
+        # its cascade has finished.
+        visited = kwargs.pop('_visited', None)
+        if visited is None:
+            visited = set()
+        key = (self._meta.label, self.pk)
+        if key in visited:
+            return
+        visited.add(key)
+        kwargs['_visited'] = visited
+
         now = timezone.now()
         self.deleted_at = None
         self.restored_at = now
@@ -272,6 +299,9 @@ class SoftDeleteModel(models.Model):
         # Initialize an empty response counter
         deleted_counter = (0, {})
 
+        visited = kwargs.get('_visited') or set()
+        cascade_root = kwargs.get('_cascade_root')
+
         if hasattr(field, 'on_delete'):
             on_delete = field.on_delete
         elif hasattr(field, 'remote_field') and hasattr(field.remote_field, 'on_delete'):
@@ -281,17 +311,46 @@ class SoftDeleteModel(models.Model):
 
         if on_delete == models.CASCADE:
             if isinstance(related_object, SoftDeleteModel):
+                if related_object.is_deleted or (
+                    (related_object._meta.label, related_object.pk) in visited
+                ):
+                    # Already soft-deleted, or already handled by this cascade.
+                    return deleted_counter
                 if strict:
                     kwargs['strict'] = strict
                 deleted_counter = related_object.delete(transaction_id=transaction_id, *args, **kwargs)
             else:
-                kwargs.pop("o2o_model", None)
+                kwargs.pop('_visited', None)
+                kwargs.pop('_cascade_root', None)
                 deleted_counter = related_object.delete(*args, **kwargs)
         elif on_delete == models.SET_NULL:
             setattr(related_object, field.remote_field.name, None)
             related_object.save()
 
         elif on_delete == models.PROTECT:
+            if not isinstance(field, ForeignObjectRel):
+                # Forward relation: `self` holds the foreign key. PROTECT guards the
+                # *referenced* object from deletion; deleting the referrer is allowed
+                # and must leave the referenced object untouched.
+                return deleted_counter
+
+            if isinstance(related_object, SoftDeleteModel) and (
+                related_object.is_deleted
+                or (related_object._meta.label, related_object.pk) in visited
+            ):
+                # The protecting object is already soft-deleted (or is being deleted
+                # by this very cascade), so there is nothing live left to protect.
+                return deleted_counter
+
+            if cascade_root is not None and cascade_root != (self._meta.label, self.pk):
+                # `self` is being soft-deleted as part of a wider cascade (e.g. its
+                # container is being deleted). The protecting object belongs to the
+                # same object graph and is reached through its own cascade path, so
+                # raising here would abort the whole container delete over an object
+                # the cascade removes anyway. Direct deletes of `self` (where it is
+                # the cascade root) still raise, mirroring Django's PROTECT.
+                return deleted_counter
+
             related_query_name = (field.remote_field.related_query_name or
                                     field.remote_field.related_name or
                                     field.opts.model_name)
@@ -386,28 +445,18 @@ class SoftDeleteModel(models.Model):
         # Initialize an empty response counter
         deleted_counter = (0, {})
 
+        # Cycle protection is handled by the `_visited` set threaded through the
+        # cascade (see delete()), so both sides of the one-to-one can safely be
+        # visited. The previous marker-based guard (`o2o_model`/`o2o_remote`)
+        # depended on the two sides of the relation resolving to different branches
+        # of a related-name lookup, which broke down (infinite recursion or silently
+        # skipped deletes) whenever the related_name collided with an attribute on
+        # the remote model.
         related_object = getattr(self, field.name, None)
         if related_object:
-            remote_model = field.remote_field.model
-            related_query_name = (
-                    field.remote_field.related_query_name
-                    or field.remote_field.related_name
-                    or field.opts.model_name
+            deleted_counter = self.__delete_related_object(
+                field, related_object, strict, transaction_id, *args, **kwargs
             )
-            if callable(related_query_name):
-                related_query_name = related_query_name()
-            if hasattr(remote_model, related_query_name):
-                if kwargs.get('o2o_model') != transaction_id:
-                    kwargs['o2o_remote'] = transaction_id
-                    deleted_counter = self.__delete_related_object(
-                        field, related_object, strict, transaction_id, *args, **kwargs
-                    )
-            elif hasattr(self, related_query_name):
-                if kwargs.get('o2o_remote') != transaction_id:
-                    kwargs['o2o_model'] = transaction_id
-                    deleted_counter = self.__delete_related_object(
-                        field, related_object, strict, transaction_id, *args, **kwargs
-                    )
 
         return deleted_counter
 
