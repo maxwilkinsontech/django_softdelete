@@ -105,3 +105,33 @@ class NotSoftOneToOneModel(models.Model):
     product = models.OneToOneField(
         ProductNotSoftRelations, on_delete=models.CASCADE, null=True
     )
+
+
+class Report(SoftDeleteModel):
+    name = models.CharField(max_length=32)
+
+
+class ReportSnapshot(SoftDeleteModel):
+    # The related_name of this one-to-one ("snapshot") collides with the name of
+    # another field on this model. This shape used to defeat the marker-based
+    # one-to-one recursion guard: both directions of the cascade resolved to the
+    # same guard branch and delete()/restore() recursed forever.
+    report = models.OneToOneField(
+        Report, on_delete=models.CASCADE, related_name='snapshot',
+    )
+    snapshot = models.CharField(max_length=32, blank=True)
+
+
+class Ledger(SoftDeleteModel):
+    name = models.CharField(max_length=32)
+
+
+class LedgerEntry(SoftDeleteModel):
+    # Self-referential PROTECT chain: an entry cannot be deleted directly while a
+    # successor points at it, but deleting the whole ledger must delete the chain.
+    ledger = models.ForeignKey(
+        Ledger, on_delete=models.CASCADE, related_name='entries',
+    )
+    previous = models.OneToOneField(
+        'self', on_delete=models.PROTECT, null=True, blank=True, related_name='next',
+    )

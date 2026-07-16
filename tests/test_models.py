@@ -570,3 +570,91 @@ class TestSoftDeleteModel:
             Product.global_objects.get(id=product.id)
         with pytest.raises(Option.DoesNotExist):
             Option.global_objects.get(id=option.id)
+
+
+@pytest.mark.django_db
+class TestOneToOneCycle:
+    """
+    Regression tests for cascades over one-to-one relations whose related_name
+    collides with an attribute on the remote model. The old marker-based guard
+    resolved both directions of the relation to the same branch, so delete() and
+    restore() recursed until RecursionError.
+    """
+
+    def test_delete_cascades_once_through_the_cycle(self):
+        report = Report.objects.create(name='r')
+        ReportSnapshot.objects.create(report=report, snapshot='s')
+
+        report.delete()
+
+        assert Report.objects.count() == 0
+        assert ReportSnapshot.objects.count() == 0
+        assert Report.deleted_objects.count() == 1
+        assert ReportSnapshot.deleted_objects.count() == 1
+
+    def test_delete_from_the_other_side_of_the_cycle(self):
+        report = Report.objects.create(name='r')
+        snapshot = ReportSnapshot.objects.create(report=report, snapshot='s')
+
+        snapshot.delete()
+
+        assert Report.objects.count() == 0
+        assert ReportSnapshot.objects.count() == 0
+
+    def test_restore_cascades_once_through_the_cycle(self):
+        report = Report.objects.create(name='r')
+        ReportSnapshot.objects.create(report=report, snapshot='s')
+        report.delete()
+
+        Report.deleted_objects.get(pk=report.pk).restore()
+
+        assert Report.objects.count() == 1
+        assert ReportSnapshot.objects.count() == 1
+        assert Report.deleted_objects.count() == 0
+        assert ReportSnapshot.deleted_objects.count() == 0
+
+
+@pytest.mark.django_db
+class TestProtectedChainCascade:
+    """
+    Regression tests for self-referential PROTECT chains (entry N+1 protects
+    entry N). Deleting an entry directly must still raise ProtectedError, but
+    deleting the container must soft-delete the whole chain instead of failing
+    on whichever entry happens to be cascaded before its successor.
+    """
+
+    def _make_chain(self):
+        ledger = Ledger.objects.create(name='l')
+        first = LedgerEntry.objects.create(ledger=ledger)
+        second = LedgerEntry.objects.create(ledger=ledger, previous=first)
+        third = LedgerEntry.objects.create(ledger=ledger, previous=second)
+        return ledger, first, second, third
+
+    def test_container_delete_cascades_through_protected_chain(self):
+        ledger, *_ = self._make_chain()
+
+        ledger.delete()
+
+        assert Ledger.objects.count() == 0
+        assert LedgerEntry.objects.count() == 0
+        assert Ledger.deleted_objects.count() == 1
+        assert LedgerEntry.deleted_objects.count() == 3
+
+    def test_direct_delete_of_protected_entry_raises(self):
+        ledger, first, second, third = self._make_chain()
+
+        with pytest.raises(ProtectedError):
+            first.delete()
+
+        assert LedgerEntry.objects.count() == 3
+
+    def test_direct_delete_of_chain_tail_is_allowed(self):
+        ledger, first, second, third = self._make_chain()
+
+        third.delete()
+
+        assert LedgerEntry.deleted_objects.count() == 1
+        # PROTECT is a constraint on deleting the *referenced* entry; deleting the
+        # referrer must leave the referenced entry untouched.
+        assert LedgerEntry.objects.filter(pk=second.pk).exists()
+        assert LedgerEntry.objects.filter(pk=first.pk).exists()
